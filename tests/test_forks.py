@@ -218,3 +218,16 @@ def test_the_digest_does_not_repeat_the_parents_messages_under_a_fork(tmp_path):
     _, proj = family(tmp_path)
     got = cd.user_messages_since([str(proj / f"{F1}.jsonl")], None, 50)
     assert got == [f"branch one question {k}" for k in range(4)]
+
+
+# --- views of a fork and of a family ----------------------------------------------------------
+
+def test_his_words_of_a_fork_are_its_own_and_a_family_has_each_once(tmp_path):
+    home, _ = family(tmp_path)
+    fork = run_cli(home, F1, "--his", "--raw").stdout
+    assert "branch one question 0" in fork and "trunk question" not in fork
+    fam = run_cli(home, "--family", F1, "--his", "--replies", "--raw").stdout
+    for k in range(5):
+        assert fam.count(f"trunk question {k}\n") == 1          # the shared history once
+    assert fam.count("branch one question 3") == 1 and fam.count("branch two question 1") == 1
+    assert "trunk answer 4" in fam                               # the closing replies come with them

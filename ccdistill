@@ -45,6 +45,16 @@ Flags:
   --raw              transcript only, no header + no metadata (for further piping)
   --since/--until/--last/--level   slice a long session (see the README); --since and --last
                      are read from the END of the transcript, so the cost follows the slice
+  --his              only what the human typed (messages typed while the assistant worked
+                     included), without skill bodies, scheduled prompts, notifications, other
+                     sessions' messages, and the lines the human quotes (--quotes keeps those)
+  --replies          each turn's closing reply, without reasoning, tool calls and the empty
+                     links a reader never sees (--notes keeps those); --his --replies = the dialogue
+  --since-compaction [N] / --before-compaction [N]
+                     only what came after / before the last compaction (the Nth-last); together,
+                     the stretch between two. Only that part of the transcript is read.
+  --sizes            how many tokens each of these views would print, and stop (--json: JSON);
+                     the header's **Sizes** line and `--list --json` (`tokens`) say the same
   --full-pass        with --since/--last: read the whole transcript instead (slower; counts turns)
   --inherited        for a forked session: also show the history it copied from its parent
   --family           the session, its ancestors on disk and every fork of any of them, each turn
@@ -633,11 +643,25 @@ def _scope_rows(project=None, all_projects=False, limit=20):
     return _dedupe_rows(rows)[:limit], dirs[0]
 
 
+def _row_tokens(f, d, sid):
+    """A listed session's size table in tokens (see size_tokens), from the cache when its files are
+    unchanged; None when it cannot be read."""
+    try:
+        if isinstance(d, str):
+            return size_tokens(other_sizes(codex_path=f))
+        chain = _chain_for_session(sid, _dirs_containing_session(sid) or [d])
+        return size_tokens(cc_sizes(chain, sid)) if chain else None
+    except Exception:
+        return None
+
+
 def _emit_list(rows, as_json):
     """Non-interactive session discovery for agents/scripts. Each row's `id` is what
     you pass back to `ccdistill <id>`. TSV by default (id, modified, size, project,
-    title); JSON with --json. `size_kb` is a free proxy for how substantial a session
-    is — an agent can skip a tiny just-started session (e.g. its own)."""
+    title); JSON with --json, where `tokens` says how many tokens each view of the session
+    would print (whole, level_user, his, his_quotes, replies, his_replies, since_compaction).
+    `size_kb` is a free proxy for how substantial a session is — an agent can skip a tiny
+    just-started session (e.g. its own)."""
     import datetime as _dt
     titles = _ccd_titles_for({Path(f).stem for f, _, d in rows if not isinstance(d, str)})
     items = []
@@ -660,6 +684,8 @@ def _emit_list(rows, as_json):
             "title": title,
             "forked_from": fork,
         })
+        if as_json:
+            items[-1]["tokens"] = _row_tokens(f, d, sid)
     if as_json:
         print(json.dumps(items, indent=2))
     else:
@@ -701,11 +727,35 @@ def _tool_stub(name: str, inp: dict) -> str | None:
 
 
 # ---- distillation ------------------------------------------------------------
+def _unqueue(o):
+    """A message that arrived while the assistant worked is stored as an attachment of type
+    `queued_command` instead of a user line (121 of the 344 messages the human typed in an 18-day
+    session of December 2026, read by no view of ccdistill until then). Returned as the user line
+    it stands for; any other line unchanged. Its origin is kept; an old record without one is the
+    human's when its mode is `prompt`, and a notification otherwise."""
+    if o.get("type") != "attachment":
+        return o
+    a = o.get("attachment") or {}
+    if a.get("type") != "queued_command" or not a.get("prompt"):
+        return o
+    org = a.get("origin")
+    if not isinstance(org, dict):
+        org = {"kind": "human" if a.get("commandMode") == "prompt" else a.get("commandMode") or "queued"}
+    return {"type": "user", "message": {"role": "user", "content": a["prompt"]}, "origin": org,
+            "isMeta": a.get("isMeta"), "queued": True,
+            **{k: o.get(k) for k in ("timestamp", "sessionId", "uuid", "isSidechain")}}
+
+
 def _turn_of(o, keep_thinking=True, thinking_chars=700, level="full"):
     """One parsed transcript line -> (role, text, timestamp) or None when it holds no
     kept turn. level='full' keeps everything; level='user' keeps the human's turns plus
     the assistant's tool-call intents only (drops assistant prose + thinking) — the
-    cheap arc-only view for very long sessions."""
+    cheap arc-only view for very long sessions. A message the human typed while the
+    assistant worked (a queued_command attachment) is a user turn like any other."""
+    if o.get("type") == "attachment":
+        o = _unqueue(o)
+        if o.get("type") != "user" or (o.get("origin") or {}).get("kind") != "human":
+            return None
     if o.get("type") not in ("user", "assistant"):
         return None                   # drops attachment/system/snapshot/... = CLAUDE.md+reminders
     if o.get("isSidechain") or o.get("isCompactSummary"):
@@ -752,10 +802,11 @@ def _turn_of(o, keep_thinking=True, thinking_chars=700, level="full"):
 # API request blobs, snapshots, titles). It holds for compact JSON, which Claude Code writes;
 # a file written with a space after the colon is read without it (_compact_json).
 _USER_MARK, _ASSISTANT_MARK = b'"type":"user"', b'"type":"assistant"'
+_QUEUED_MARK = b'"type":"queued_command"'      # a message typed while the assistant worked (_unqueue)
 
 
 def _candidate(raw: bytes) -> bool:
-    return _USER_MARK in raw or _ASSISTANT_MARK in raw
+    return _USER_MARK in raw or _ASSISTANT_MARK in raw or _QUEUED_MARK in raw
 
 
 def _compact_json(jsonl: str) -> bool:
@@ -777,16 +828,23 @@ def _json_line(raw: bytes):
         return None
 
 
-def _lines_forward(jsonl: str):
+def _lines_forward(jsonl: str, start: int = 0, stop: int | None = None):
     """Parsed lines of a transcript, oldest first; lines that cannot hold a turn are not
-    parsed when the file is compact JSON."""
+    parsed when the file is compact JSON. `start` and `stop` are byte offsets of line starts:
+    the lines from `start` up to, not including, the line that begins at `stop`."""
     try:
         fh = open(jsonl, "rb")
     except Exception:
         return
     prefilter = _compact_json(jsonl)
     with fh:
+        pos = start
+        if start:
+            fh.seek(start)
         for raw in fh:
+            if stop is not None and pos >= stop:
+                return
+            pos += len(raw)
             if prefilter and not _candidate(raw):
                 continue
             o = _json_line(raw)
@@ -841,14 +899,22 @@ def _marked_lines_reversed(jsonl: str, markers):
                 return
             with mm:
                 end = len(mm)
+                # Each marker's last place before `end`, searched again only once the line it was
+                # in has been handed out: a marker that is absent, or rare, is not searched for over
+                # the whole rest of the file at every line (that made the reader quadratic in the
+                # file's length once a third, rare marker joined, 2026-12-11).
+                hits = {m: mm.rfind(m, 0, end) for m in markers}
                 while end > 0:
-                    hit = max(mm.rfind(m, 0, end) for m in markers)
+                    hit = max(hits.values())
                     if hit < 0:
                         return
                     start = mm.rfind(b"\n", 0, hit) + 1
                     stop = mm.find(b"\n", hit, end)
                     yield bytes(mm[start:stop if stop >= 0 else end])
                     end = start
+                    for m, h in hits.items():
+                        if h >= end:
+                            hits[m] = mm.rfind(m, 0, end)
     except OSError:
         return
 
@@ -856,7 +922,7 @@ def _marked_lines_reversed(jsonl: str, markers):
 def _lines_backward(jsonl: str):
     """Like _lines_forward, newest first."""
     if _compact_json(jsonl):
-        lines = _marked_lines_reversed(jsonl, (_USER_MARK, _ASSISTANT_MARK))
+        lines = _marked_lines_reversed(jsonl, (_USER_MARK, _ASSISTANT_MARK, _QUEUED_MARK))
     else:
         lines = _lines_reversed(jsonl)
     for raw in lines:
@@ -947,6 +1013,522 @@ def distill_tail(chain, lo=None, hi=None, last=None, keep_thinking=True, thinkin
                 return got
     got.reverse()
     return got
+
+
+# ---- views: the human's own words, the closing replies, a compaction window -----------------
+# Added 2026-12-11. An 18-day session (254 MB of transcript) distilled to about 958,000 tokens,
+# more than a context window holds, while the human's own words in it were 114 KB. These views
+# print one part of a session, and the header says what each would print before it is read.
+#
+# Who typed a user line. Claude Code writes `origin: {"kind": "human"}` on what the human typed
+# and other kinds on task notifications and messages from other sessions (seen from late November
+# 2026); `turnOrigin` names scheduled prompts and the host's own (`host_synthetic`, e.g. "Try
+# again"); `isMeta` marks skill bodies, scheduled pings and image notes. A line that carries none
+# of these is judged by how it begins (_NOT_HIS_LEAD), the shapes found in older transcripts.
+_NOT_HUMAN_TURN = {"scheduled", "task_notification", "peer", "host_synthetic"}
+_NOT_HIS_LEAD = ("[keepwarm ping]", "[self-scheduled", "[own follow-up", "[continue", "[Image: ",
+                 "[Request interrupted by user", "Base directory for this skill",
+                 "Another Claude session sent a message", "<cross-session-message", "<agent-message",
+                 "<task-notification", "<scheduled-task", "<system-reminder>", "<local-command",
+                 "Caveat: The messages below were generated", "(Re-invocation of",
+                 "This session is being continued")
+_APP_BLOCK_LEAD = ("<system-reminder>", "[Image: ")   # blocks the app adds inside a typed message
+_SYSREM_SPAN = re.compile(r"<system-reminder>.*?(?:</system-reminder>|\Z)", re.S)
+_LOCAL_SPAN = re.compile(r"<local-command-(stdout|stderr|caveat)>.*?(?:</local-command-\1>|\Z)", re.S)
+_BASH_OUT = re.compile(r"<bash-(stdout|stderr)>.*?(?:</bash-\1>|\Z)", re.S)
+_BASH_IN = re.compile(r"<bash-input>(.*?)</bash-input>", re.S)
+_CMD_NAME = re.compile(r"<command-name>\s*(.*?)\s*</command-name>", re.S)
+_CMD_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+_REPLY_MARK = re.compile(r"<!--\s*(?:reply|attach)\b[^>]*-->")
+# An empty markdown link renders as nothing: notes a reply carries for later sessions, unseen by
+# the reader ([](# "held: …")). 347 of the 650 KB of closing replies in the 18-day session.
+_EMPTY_LINK = re.compile(r'\[\]\(\s*[^\s)"]*\s*(?:"[^"]*"\s*)?\)')
+_COMPACT_MARK = b'"isCompactSummary":true'
+_SHORT_REPLY = 12     # a closing reply shorter than this, to a turn the human did not start, is a ping's ("warm", "...")
+
+
+def _tidy(s: str) -> str:
+    return re.sub(r"\n{3,}", "\n\n", s).strip()
+
+
+def _unwrap_typed(s: str) -> str:
+    """A typed message with the app's wrappers taken out: a slash command as `/name args`, a shell
+    command typed into the app as `! command` without its output, reply and attach markers gone."""
+    s = _SYSREM_SPAN.sub("", s)
+    s = _LOCAL_SPAN.sub("", s)
+    if "<command-name>" in s:
+        name, args = _CMD_NAME.search(s), _CMD_ARGS.search(s)
+        s = ((name.group(1) if name else "") + " " + (args.group(1).strip() if args else "")).strip()
+    if "<bash-input>" in s:
+        s = _BASH_IN.sub(lambda m: "! " + m.group(1).strip(), _BASH_OUT.sub("", s))
+    return _tidy(_REPLY_MARK.sub("", s))
+
+
+def _strip_quotes(s: str) -> str:
+    """The message without the lines it quotes (lines starting with `>`), outside code fences."""
+    out, fence = [], False
+    for line in s.split("\n"):
+        st = line.lstrip()
+        if st.startswith("```"):
+            fence = not fence
+        if not fence and st.startswith(">"):
+            continue
+        out.append(line)
+    return _tidy("\n".join(out))
+
+
+def _typed_text(o):
+    """What the human typed in a transcript line, quotes kept; None for a line the human did not
+    type (a tool result, a skill body, a scheduled prompt, a notification, another session's message)."""
+    o = _unqueue(o)
+    if o.get("type") != "user" or o.get("isSidechain") or o.get("isCompactSummary"):
+        return None
+    org = o.get("origin")
+    known = isinstance(org, dict)
+    if known and org.get("kind") != "human":
+        return None
+    if not known and (o.get("isMeta") or o.get("turnOrigin") in _NOT_HUMAN_TURN):
+        return None
+    cont = (o.get("message") or {}).get("content")
+    if isinstance(cont, str):
+        texts = [cont]
+    elif isinstance(cont, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in cont):
+            return None
+        texts = [b.get("text") or "" for b in cont if isinstance(b, dict) and b.get("type") == "text"]
+    else:
+        return None
+    parts = []
+    for t in texts:
+        s = t.strip()
+        if not s or s.startswith(_APP_BLOCK_LEAD) or (not known and s.startswith(_NOT_HIS_LEAD)):
+            continue
+        s = _unwrap_typed(s)
+        if s:
+            parts.append(s)
+    return "\n\n".join(parts) or None
+
+
+def _starter_label(o) -> str:
+    """What a user line the human did not type is, in a few words, for the heading of its reply."""
+    org = o.get("origin") if isinstance(o.get("origin"), dict) else {}
+    kind = org.get("kind") or o.get("turnOrigin") or ""
+    cont = (o.get("message") or {}).get("content")
+    s = (cont if isinstance(cont, str) else " ".join(
+        b.get("text") or "" for b in cont or [] if isinstance(b, dict))).lstrip()
+    if kind in ("task-notification", "task_notification") or s.startswith("<task-notification"):
+        return "a background task's report"
+    if kind == "peer" or s.startswith(("Another Claude session sent", "<cross-session-message", "<agent-message")):
+        return "a message from another session"
+    if kind == "scheduled" or s.startswith(("[keepwarm ping]", "[self-scheduled", "[own follow-up",
+                                             "[continue", "<scheduled-task")):
+        return "a scheduled prompt"
+    if s.startswith(("Base directory for this skill", "# ")):
+        return "a skill's instructions"
+    if s.startswith("[Request interrupted"):
+        return "an interruption"
+    if s.startswith("<system-reminder>"):
+        return "a note from the app"
+    if kind == "host_synthetic":
+        return "the app's own prompt"
+    return "a prompt the user did not type"
+
+
+def _cc_pieces(o):
+    """A transcript line as view pieces [(kind, text)]: `his` (typed by the human), `other` (a user
+    line the human did not type; text = what it is), `result` (a tool result: what follows it is
+    the same turn going on), `text`, `think`, `tool`. Compaction summaries give none."""
+    o = _unqueue(o)
+    t = o.get("type")
+    if t not in ("user", "assistant") or o.get("isSidechain") or o.get("isCompactSummary"):
+        return []
+    cont = (o.get("message") or {}).get("content")
+    if t == "user":
+        if isinstance(cont, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in cont):
+            return [("result", "")]
+        typed = _typed_text(o)
+        if typed:
+            return [("his", typed)]
+        if not cont:
+            return []
+        return [("other", _starter_label(o))]
+    out = []
+    for b in cont if isinstance(cont, list) else [{"type": "text", "text": cont or ""}]:
+        if not isinstance(b, dict):
+            continue
+        bt = b.get("type")
+        if bt == "text":
+            s = (b.get("text") or "").strip()
+            if s and not any(m in s for m in _NOISE):
+                out.append(("text", s))
+        elif bt == "thinking":
+            out.append(("think", ""))          # never shown in a view; it only ends a run of text
+        elif bt == "tool_use":
+            stub = _tool_stub(b.get("name", "?"), b.get("input"))
+            if stub:
+                out.append(("tool", stub))
+    return out
+
+
+def _pieces_of_turns(turns):
+    """View pieces for a Codex or Antigravity turn list read unmerged (one piece a record): the
+    human's turns are what they typed (injected text is already left out), the rest is sorted by how
+    it begins."""
+    out = []
+    for role, text, ts in turns:
+        if role == USER_LABEL:
+            out.append(("his", text, ts))
+        elif text.startswith("> 💭"):
+            out.append(("think", text, ts))
+        elif text.startswith("⏺"):
+            out.append(("tool", text, ts))
+        elif role == "⑂ Fork":
+            out.append(("mark", text, ts))
+        else:
+            out.append(("text", text, ts))
+    return out
+
+
+def view_turns(pieces, his=False, replies=False, quotes=False, notes=False, speaker="Claude"):
+    """The turns a view prints, from (kind, text, ts) pieces in order. his: what the human typed,
+    without the lines they quote unless `quotes`. replies: each turn's closing reply, the last run
+    of the assistant's text before the next user line, without reasoning, tool calls or (unless
+    `notes`) the empty links a reader never sees. A turn begins at the first user line after the
+    assistant's last text, reasoning or tool call; a user line after a tool result is the same turn
+    going on (a skill body loaded by a tool call, a message typed while the assistant worked), and an
+    interruption ends the turn. A reply to a turn the human did not start is headed with what
+    started it, and dropped when it is shorter than _SHORT_REPLY characters (the reply to a ping)."""
+    out, run, starter, in_user, last_kind, reply_ts = [], [], None, False, None, ""
+
+    def close():
+        if not replies or starter is None:
+            return
+        t = "\n\n".join(run)
+        t = _tidy(t if notes else _EMPTY_LINK.sub("", t))
+        if not t:
+            return
+        if starter == "his":
+            out.append((speaker, t, reply_ts))
+        elif len(t) >= _SHORT_REPLY:
+            out.append((f"{speaker} · after {starter}", t, reply_ts))
+
+    for kind, text, ts in pieces:
+        if kind == "break" or (kind == "other" and text == "an interruption"):
+            close()
+            run, starter, last_kind, in_user = [], None, None, False
+            continue
+        if kind in ("his", "other"):
+            if not in_user and last_kind != "result":
+                close()
+                run, starter, last_kind = [], None, None
+            in_user = True
+            if kind == "his":
+                starter = "his"
+                if his:
+                    t = text if quotes else _strip_quotes(text)
+                    if t:
+                        out.append((USER_LABEL, t, ts))
+            elif starter is None:
+                starter = text
+        elif kind == "mark":
+            out.append(("⑂ Fork", text, ts))
+        elif kind == "result":
+            in_user, last_kind = False, "result"
+        else:
+            in_user = False
+            if kind == "text":
+                if last_kind != "text":
+                    run = []
+                run.append(text)
+                reply_ts = ts
+            last_kind = kind
+    close()
+    return out
+
+
+def cc_pass(chain, only=None, marks=None, keep_thinking=True, thinking_chars=700, level="full",
+            ranges=None, sizes=False):
+    """One forward pass over a chain: {"turns": what `distill` returns for these settings,
+    "pieces": view pieces, "compactions": timestamps of the compactions read} and, with sizes,
+    {"default": the default distill, "user": --level user}, for the size line. `ranges` maps a
+    file to (start, stop) byte offsets (stop None = to the end); a file not in it is skipped
+    when ranges is given."""
+    turns, pieces, comps, dflt, usr = [], [], [], [], []
+    last_user, last_pid = False, None
+    same = keep_thinking and thinking_chars == 700 and level == "full"
+    for jsonl in chain:
+        if ranges is not None and jsonl not in ranges:
+            continue
+        start, stop = (ranges or {}).get(jsonl, (0, None))
+        mark = (marks or {}).get(jsonl)
+        own = (_fork_info(jsonl) or {}).get("own") if mark else None
+        for o in _lines_forward(jsonl, start, stop):
+            if _copied(o, jsonl, only):
+                continue
+            ts = (o.get("timestamp") or "")[:19]
+            if o.get("isCompactSummary") and not o.get("isSidechain"):
+                comps.append(ts)
+            if mark and o.get("sessionId") == own:
+                turns.append(("⑂ Fork", mark, ""))
+                pieces.append(("mark", mark, ""))
+                if sizes:
+                    dflt.append(("⑂ Fork", mark, ""))
+                    usr.append(("⑂ Fork", mark, ""))
+                mark = None
+            t = _turn_of(o, keep_thinking, thinking_chars, level)
+            if t:
+                turns.append(t)
+            ps = _cc_pieces(o)
+            if ps and ps[0][0] in ("his", "other"):
+                # Two user lines in a row belong to one prompt (a slash command and its skill body)
+                # unless their prompt ids differ: then the first got no reply (a shell command typed
+                # into the app) and the second starts a turn of its own.
+                pid = o.get("promptId")
+                if last_user and pid and last_pid and pid != last_pid:
+                    pieces.append(("break", "", ts))
+                last_user, last_pid = True, pid
+            elif ps:
+                last_user = False
+            for kind, text in ps:
+                pieces.append((kind, text, ts))
+            if sizes:
+                d = t if same else _turn_of(o)
+                if d:
+                    dflt.append(d)
+                u = t if level == "user" else _turn_of(o, level="user")
+                if u:
+                    usr.append(u)
+    return {"turns": turns, "pieces": pieces, "compactions": comps, "default": dflt, "user": usr}
+
+
+def compactions(chain, only=None):
+    """[(timestamp, file, offset of the line start)] of every compaction in a chain, in order,
+    found by searching the memory-mapped files for the compaction summary's mark, so finding them
+    in a 250 MB transcript costs the search, not a parse. The timestamp is the summary's, a moment
+    after the boundary; every turn before the compaction is older."""
+    out = []
+    for jsonl in chain:
+        try:
+            fh = open(jsonl, "rb")
+        except OSError:
+            continue
+        with fh:
+            try:
+                mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+            except (ValueError, OSError):
+                continue
+            with mm:
+                pos = 0
+                while True:
+                    hit = mm.find(_COMPACT_MARK, pos)
+                    if hit < 0:
+                        break
+                    start = mm.rfind(b"\n", 0, hit) + 1
+                    stop = mm.find(b"\n", hit)
+                    stop = len(mm) if stop < 0 else stop
+                    o = _json_line(bytes(mm[start:stop]))
+                    if (isinstance(o, dict) and o.get("isCompactSummary") and not o.get("isSidechain")
+                            and o.get("timestamp") and not _copied(o, jsonl, only)):
+                        out.append((o["timestamp"][:19], jsonl, start))
+                    pos = stop
+    return out
+
+
+def _second_before(ts19: str) -> str:
+    import datetime as _dt
+    try:
+        return (_dt.datetime.fromisoformat(ts19) - _dt.timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return ts19
+
+
+def _nth_last(k: int) -> str:
+    return "the last" if k == 1 else f"the {k}{'nd' if k == 2 else 'rd' if k == 3 else 'th'}-last"
+
+
+def _pick_compactions(n, since_n=None, before_n=None):
+    """Indices of the compactions --since-compaction N and --before-compaction M name (the Nth-last,
+    the Mth-last), checked against how many there are and against each other."""
+    for k, flag in ((since_n, "--since-compaction"), (before_n, "--before-compaction")):
+        if k is not None and (k < 1 or k > n):
+            raise SystemExit(f"{PROG}: {flag} {k}: this session has {n} compaction{'s' if n != 1 else ''}"
+                             + ("" if n else "; read it whole, or slice it with --since/--until/--last"))
+    i_lo = n - since_n if since_n else None
+    i_hi = n - before_n if before_n else None
+    if i_lo is not None and i_hi is not None and i_lo >= i_hi:
+        raise SystemExit(f"{PROG}: --since-compaction {since_n} comes after --before-compaction {before_n}: "
+                         f"nothing lies between them")
+    return i_lo, i_hi
+
+
+def _comp_bounds(times, since_n=None, before_n=None):
+    """(lo, hi, banner words) for a compaction window over compaction timestamps (UTC, oldest first)."""
+    i_lo, i_hi = _pick_compactions(len(times), since_n, before_n)
+    bits = []
+    if i_lo is not None:
+        bits.append(f"since {_nth_last(since_n)} compaction ({_local(times[i_lo])})")
+    if i_hi is not None:
+        bits.append(f"before {_nth_last(before_n)} compaction ({_local(times[i_hi])})")
+    return (times[i_lo] if i_lo is not None else None,
+            _second_before(times[i_hi]) if i_hi is not None else None, bits)
+
+
+def compaction_ranges(chain, comps, since_n=None, before_n=None):
+    """(ranges for cc_pass, lo, hi, banner words) for --since-compaction N / --before-compaction M:
+    from the Nth-last compaction on, before the Mth-last, or between them. lo/hi are UTC strings for
+    the turn filter; the byte ranges let the pass read only that part of the chain."""
+    lo, hi, bits = _comp_bounds([c[0] for c in comps], since_n, before_n)
+    i_lo, i_hi = _pick_compactions(len(comps), since_n, before_n)
+    lo_c = comps[i_lo] if i_lo is not None else None
+    hi_c = comps[i_hi] if i_hi is not None else None
+    order = {f: i for i, f in enumerate(chain)}
+    ranges = {}
+    for f in chain:
+        i = order[f]
+        start, stop = 0, None
+        if lo_c:
+            j = order[lo_c[1]]
+            if i < j:
+                continue
+            if i == j:
+                start = lo_c[2]
+        if hi_c:
+            j = order[hi_c[1]]
+            if i > j:
+                continue
+            if i == j:
+                stop = hi_c[2]
+        ranges[f] = (start, stop)
+    return ranges, lo, hi, bits
+
+
+def _codex_compactions(path):
+    """Timestamps (UTC, to the second) of a Codex rollout's `compacted` records, oldest first."""
+    out = []
+    try:
+        for raw in open(path, "rb"):
+            if b'"type":"compacted"' not in raw:
+                continue
+            o = _json_line(raw)
+            if isinstance(o, dict) and o.get("type") == "compacted" and o.get("timestamp"):
+                out.append(o["timestamp"][:19])
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def _body_chars(turns) -> int:
+    """Characters of the transcript body `render` builds from these turns."""
+    return sum(5 + len(r) + len(t) for r, t, *_ in turns) + 2 * max(0, len(turns) - 1)
+
+
+def size_table(default, user, pieces, comps):
+    """What each view prints for a session, in characters of transcript body: the counts behind
+    the header's size line, --sizes and --list --json (tokens are characters / 4, as elsewhere)."""
+    def v(p, **k):
+        return _body_chars(view_turns(p, **k))
+    sz = {"whole": _body_chars(default), "level_user": _body_chars(user),
+          "his": v(pieces, his=True), "his_quotes": v(pieces, his=True, quotes=True),
+          "replies": v(pieces, replies=True), "his_replies": v(pieces, his=True, replies=True),
+          "compactions": len(comps), "since_compaction": None}
+    if comps:
+        lo = comps[-1]
+        after = [t for t in default if not t[2] or t[2] >= lo]
+        p = [x for x in pieces if not x[2] or x[2] >= lo]
+        sz["since_compaction"] = {"at": lo, "whole": _body_chars(after), "his": v(p, his=True),
+                                  "his_replies": v(p, his=True, replies=True)}
+    return sz
+
+
+def _tok(chars) -> int:
+    """Tokens of a brief whose transcript body has `chars` characters: the header and metadata
+    lines (about 500 characters besides HEADER) added."""
+    return max(1, (chars + len(HEADER) + 500) // 4)
+
+
+def _k(n: int) -> str:
+    return f"{n / 1000:.0f}k" if n >= 10000 else f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def size_tokens(sz):
+    """The size table in tokens (the header and metadata lines included), for --list --json and --sizes --json."""
+    if not sz:
+        return None
+    out = {k: _tok(sz[k]) for k in ("whole", "level_user", "his", "his_quotes", "replies", "his_replies")}
+    out["compactions"] = sz["compactions"]
+    sc = sz.get("since_compaction")
+    out["since_compaction"] = ({"at": sc["at"], **{k: _tok(sc[k]) for k in ("whole", "his", "his_replies")}}
+                               if sc else None)
+    return out
+
+
+def size_line(sz) -> str:
+    """The header's size line: what each view would print, so a session can choose before it reads."""
+    t = size_tokens(sz)
+    s = (f"**Sizes (~tokens):** whole {_k(t['whole'])} · `--level user` {_k(t['level_user'])} · "
+         f"`--his` {_k(t['his'])} (`--quotes` {_k(t['his_quotes'])}) · `--replies` {_k(t['replies'])} · "
+         f"`--his --replies` {_k(t['his_replies'])}")
+    sc = t["since_compaction"]
+    if sc:
+        s += (f" · after the last of {t['compactions']} compaction{'s' if t['compactions'] != 1 else ''} "
+              f"({_local(sc['at'])}, `--since-compaction`): whole {_k(sc['whole'])}, "
+              f"`--his` {_k(sc['his'])}, `--his --replies` {_k(sc['his_replies'])}")
+    else:
+        s += " · never compacted"
+    return s
+
+
+_SIZE_CACHE = HOME / ".cache" / "ccdistill" / "sizes.json"
+
+
+def _fingerprint(chain) -> str:
+    parts = []
+    for f in chain:
+        try:
+            st = os.stat(f)
+        except OSError:
+            continue
+        parts.append(f"{f}:{st.st_size}:{st.st_mtime_ns}")
+    return ";".join(parts)
+
+
+def _cached_sizes(sid, chain):
+    try:
+        e = json.loads(_SIZE_CACHE.read_text(encoding="utf-8")).get(sid) or {}
+    except Exception:
+        return None
+    return e.get("sizes") if e.get("key") == _fingerprint(chain) else None
+
+
+def _store_sizes(sid, chain, sz):
+    """Remember a session's size table under the sizes and times of its files, so --list and a
+    later read from the end can show it without a pass. A file that changed makes it stale."""
+    try:
+        _SIZE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            data = json.loads(_SIZE_CACHE.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        data[sid] = {"key": _fingerprint(chain), "sizes": sz}
+        if len(data) > 2000:                                  # keep the newest 1,500
+            data = dict(list(data.items())[-1500:])
+        tmp = _SIZE_CACHE.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, _SIZE_CACHE)
+    except OSError:
+        pass
+
+
+def cc_sizes(chain, sid=None):
+    """The size table of a Claude Code session chain, from the cache when its files are unchanged."""
+    sid = sid or (_own_id(chain[-1]) if chain else "?")
+    sz = _cached_sizes(sid, chain)
+    if sz is None:
+        only, marks = _fork_filter(chain)
+        r = cc_pass(chain, only=only, marks=marks, sizes=True)
+        sz = size_table(r["default"], r["user"], r["pieces"], r["compactions"])
+        _store_sizes(sid, chain, sz)
+    return sz
 
 
 # ---- Codex ------------------------------------------------------------------
@@ -1186,8 +1768,9 @@ def _codex_tool_stubs(script: str):
     return stubs
 
 
-def distill_codex(path, keep_thinking=True, thinking_chars=700, level="full"):
-    """Codex rollout → the same (role, text, ts) turn list `distill` returns."""
+def distill_codex(path, keep_thinking=True, thinking_chars=700, level="full", merge=True):
+    """Codex rollout → the same (role, text, ts) turn list `distill` returns. merge=False keeps one
+    piece a record (the views need to tell a reply from reasoning and tool calls)."""
     turns = []
     try:
         fh = open(path, encoding="utf-8", errors="replace")
@@ -1234,6 +1817,8 @@ def distill_codex(path, keep_thinking=True, thinking_chars=700, level="full"):
                 args = " ".join(str(p.get("arguments", "")).split())
                 turns.append(("Codex", f"⏺ {p.get('name', '?')}: " + (args[:110] + "…" if len(args) > 110 else args), ts))
             # *_output → dropped (bulky; the call stub carries intent)
+    if not merge:
+        return turns
     # merge consecutive same-role pieces into one turn, as CC transcripts arrive
     merged = []
     for role, text, ts in turns:
@@ -1513,12 +2098,14 @@ def _relation_notes(chain, only):
     return notes, start
 
 
-def family_turns(chain, keep_thinking=True, thinking_chars=700, level="full", since=None, until=None, last=None):
+def family_turns(chain, keep_thinking=True, thinking_chars=700, level="full", since=None, until=None, last=None,
+                 view=None):
     """A session, the session it was forked from, and every session forked from any of them,
     each turn once: (turns, files read, trunk chain, member ids). The trunk is the oldest
     ancestor whose transcript is on disk; its turns come first, with a ⑂ marker where each fork
     branches off, then each fork's own turns under its own heading, a fork's forks after it.
-    since/until/last apply to each session's turns."""
+    since/until/last apply to each session's turns; `view` (view_turns options) shows each session's
+    --his/--replies view instead of its turns."""
     trunk = chain
     for _ in range(64):                                 # climb while the parent's transcript is on disk
         fi = next((x for x in map(_fork_info, trunk) if x), None)
@@ -1540,8 +2127,11 @@ def family_turns(chain, keep_thinking=True, thinking_chars=700, level="full", si
         members.append(sid)
         files.extend(ch)
         only, marks = _fork_filter(ch)
-        turns = window(distill(ch, keep_thinking, thinking_chars, level, only=only, marks=marks),
-                       since=since, until=until, last=last)
+        if view:                                        # --his/--replies: each session's view
+            turns = view_turns(cc_pass(ch, only=only, marks=marks)["pieces"], **view)
+        else:
+            turns = distill(ch, keep_thinking, thinking_chars, level, only=only, marks=marks)
+        turns = window(turns, since=since, until=until, last=last)
         kids = _children_of(sid, ch[-1], sorted({Path(f).parent for f in ch}))
         at = {}
         for kp, kfi in kids:                            # each fork's marker after the last turn before it
@@ -1581,6 +2171,7 @@ def render(turns, meta, with_header=True, with_meta=True, slice_note=""):
             f"{meta['files']}  •  **Turns kept:** {meta['kept']}\n"
             f"**Span:** {meta['first_ts']} → {meta['last_ts']}  •  **Branch:** {meta['branch'] or '?'}\n"
             + "".join(f"{n}\n" for n in meta.get("notes") or ())
+            + (f"{meta['sizes']}\n" if meta.get("sizes") else "")
             + (f"\n> ⚠ **PARTIAL VIEW — {slice_note}.** This is a slice of the session, "
                f"not the whole thing; anything outside it is unread.\n" if slice_note else "")
         )
@@ -1614,7 +2205,8 @@ def user_messages_since(chain, lo=None, n=8):
     for jsonl in reversed(chain):
         prefilter = _compact_json(jsonl)
         older = 0
-        for raw in (_marked_lines_reversed(jsonl, (_USER_MARK,)) if prefilter else _lines_reversed(jsonl)):
+        for raw in (_marked_lines_reversed(jsonl, (_USER_MARK, _QUEUED_MARK)) if prefilter
+                    else _lines_reversed(jsonl)):
             if prefilter and _TOOL_RESULT_LEAD in raw:
                 continue          # a tool result, never typed by the human, and the bulk of the user lines
             o = _json_line(raw)
@@ -1622,17 +2214,18 @@ def user_messages_since(chain, lo=None, n=8):
                 continue
             if _copied(o, jsonl, only):
                 break             # the copied records open the file: everything older is the parent's
-            t = _turn_of(o, keep_thinking=False, level="user")
-            if not t or t[0] != USER_LABEL:
+            typed = _typed_text(o)
+            if not typed:
                 continue
-            if lo and t[2] and t[2] < lo:
+            ts = (o.get("timestamp") or "")[:19]
+            if lo and ts and ts < lo:
                 older += 1
                 if older >= _OLDER_RUN:
                     return got[::-1]
                 continue
             older = 0
-            text = " ".join(t[1].split())
-            if text.startswith(_DIGEST_NOISE):
+            text = " ".join(_strip_quotes(typed).split())
+            if not text or text.startswith(_DIGEST_NOISE):
                 continue
             got.append(text)
             if len(got) >= n:
@@ -1817,11 +2410,33 @@ def main():
     ap.add_argument("--sessions", type=int, default=6, metavar="N", help="with --digest: sessions shown (default 6)")
     ap.add_argument("--cap", type=int, default=6000, metavar="N",
                     help="with --digest: hard limit in characters, about 1,500 tokens (default 6000)")
-    a = ap.parse_args()
+    ap.add_argument("--his", action="store_true",
+                    help="only what the human typed: no skill bodies, scheduled prompts, notifications or "
+                         "other sessions' messages, and without the lines they quote (--quotes keeps those)")
+    ap.add_argument("--quotes", action="store_true", help="with --his: keep the lines the human quotes (`>`)")
+    ap.add_argument("--replies", action="store_true",
+                    help="each turn's closing reply only, without reasoning, tool calls and hidden notes; "
+                         "with --his, the dialogue")
+    ap.add_argument("--notes", action="store_true",
+                    help="with --replies: keep the empty links ([](# \"…\")) that a reader never sees")
+    ap.add_argument("--since-compaction", type=int, metavar="N",
+                    help="from the last compaction on (N: from the Nth-last; the count may be left out)")
+    ap.add_argument("--before-compaction", type=int, metavar="N",
+                    help="only what came before the last compaction (N: the Nth-last; may be left out)")
+    ap.add_argument("--sizes", action="store_true",
+                    help="print how many tokens each view would print for the session, and stop (--json: JSON)")
+    a = ap.parse_args(_fix_optional_counts(sys.argv[1:]))
 
     if a.digest:
         run_digest(a)
         return
+    for bad, msg in ((a.quotes and not a.his, "--quotes goes with --his"),
+                     (a.notes and not a.replies, "--notes goes with --replies"),
+                     ((a.his or a.replies) and a.level != "full",
+                      "--his and --replies are views of their own; leave out --level")):
+        if bad:
+            print(f"{PROG}: {msg}.", file=sys.stderr)
+            sys.exit(2)
 
     def rows_for_scope(limit, all_projects):
         if CODEX_DEFAULT:
@@ -1905,16 +2520,26 @@ def main():
             dirs = _dirs_containing_session(sid) or [d]
             chain, project_dir = _chain_for_session(sid, dirs), dirs[0]
 
+    if a.sizes:
+        print_sizes(chain, codex_path, ag_id, as_json=a.json)
+        return
+    views = a.his or a.replies
+    comp_window = a.since_compaction is not None or a.before_compaction is not None
+    view_kw = dict(his=a.his, replies=a.replies, quotes=a.quotes, notes=a.notes)
     windowed = False        # True when distill_tail already applied the window (total unknown)
-    notes, own_start = [], None
+    notes, own_start, sizes, comp_bits = [], None, None, []
     if a.family and not chain:
         print(f"{PROG}: --family reads Claude Code sessions; Codex and Antigravity sessions do not fork.",
               file=sys.stderr)
         sys.exit(2)
+    if a.family and comp_window:
+        print(f"{PROG}: --since-compaction/--before-compaction read one session; each member of a family "
+              f"has its own compactions.", file=sys.stderr)
+        sys.exit(2)
     if a.family:
         turns, files, trunk, members = family_turns(
             chain, keep_thinking=not a.no_thinking, thinking_chars=a.thinking_chars, level=a.level,
-            since=a.since, until=a.until, last=a.last)
+            since=a.since, until=a.until, last=a.last, view=view_kw if views else None)
         if not turns:
             print(f"{PROG}: the family had no distillable content in this window.", file=sys.stderr)
             sys.exit(1)
@@ -1924,18 +2549,29 @@ def main():
         bits = [b for b in (f"since {a.since}" if a.since else "", f"until {a.until}" if a.until else "",
                             f"last {a.last} turns of each session" if a.last else "",
                             "level=user (assistant prose dropped, tool-call intents kept)" if a.level != "full" else "")
-                if b]
+                if b] + _view_bits(a)
         _emit(render(turns, meta, with_header=not (a.no_header or a.raw), with_meta=not a.raw,
                      slice_note=", ".join(bits)), files, turns, a)
         return
-    if ag_id:
-        chain = [str(_ag_log(ag_id))]
-        turns = distill_antigravity(ag_id, keep_thinking=not a.no_thinking,
-                                    thinking_chars=a.thinking_chars, level=a.level)
-    elif codex_path:
-        chain = [str(codex_path)]
-        turns = distill_codex(codex_path, keep_thinking=not a.no_thinking,
-                              thinking_chars=a.thinking_chars, level=a.level)
+
+    lo = _parse_bound(a.since) if a.since else None
+    hi = _parse_bound(a.until, end_of_day=True) if a.until else None
+    speaker = "Gemini" if ag_id else "Codex" if codex_path else "Claude"
+    if ag_id or codex_path:
+        chain = [str(_ag_log(ag_id))] if ag_id else [str(codex_path)]
+        dist = ((lambda **k: distill_antigravity(ag_id, **k)) if ag_id
+                else (lambda **k: distill_codex(codex_path, **k)))
+        turns = dist(keep_thinking=not a.no_thinking, thinking_chars=a.thinking_chars, level=a.level)
+        raw = dist(merge=False) if codex_path else dist()
+        default = turns if (not a.no_thinking and a.thinking_chars == 700 and a.level == "full") else dist()
+        pieces = _pieces_of_turns(raw)
+        comps = _codex_compactions(codex_path) if codex_path else []
+        sizes = size_table(default, dist(level="user"), pieces, comps)
+        if comp_window:
+            clo, chi, comp_bits = _comp_bounds([c for c in comps], a.since_compaction, a.before_compaction)
+            lo, hi = _narrow(lo, clo, hi, chi)
+        if views:
+            turns = view_turns(pieces, speaker=speaker, **view_kw)
     else:
         # schema-version sanity (warn only — parser is defensive)
         ver = ""
@@ -1948,51 +2584,150 @@ def main():
                   f"schema may have drifted, review output.", file=sys.stderr)
         only, marks = _fork_filter(chain, include_inherited=a.inherited)
         notes, own_start = _relation_notes(chain, only)
-        if (a.since or a.last) and not a.full_pass:
+        sid = _own_id(chain[-1])
+        dist_kw = dict(keep_thinking=not a.no_thinking, thinking_chars=a.thinking_chars, level=a.level)
+        if comp_window:
+            # Only the part of the chain on the asked side of the compaction is read.
+            comps = compactions(chain, only)
+            ranges, clo, chi, comp_bits = compaction_ranges(chain, comps, a.since_compaction, a.before_compaction)
+            lo, hi = _narrow(lo, clo, hi, chi)
+            r = cc_pass(chain, only=only, marks=marks, ranges=ranges, **dist_kw)
+            turns = view_turns(r["pieces"], **view_kw) if views else r["turns"]
+            sizes = _cached_sizes(sid, chain)
+        elif (a.since or a.last) and not a.full_pass and not views:
             # A window is read from the end of the transcript: the cost follows the window.
-            turns = distill_tail(
-                chain, lo=_parse_bound(a.since) if a.since else None,
-                hi=_parse_bound(a.until, end_of_day=True) if a.until else None, last=a.last,
-                keep_thinking=not a.no_thinking, thinking_chars=a.thinking_chars, level=a.level,
-                only=only)
+            turns = distill_tail(chain, lo=lo, hi=hi, last=a.last, only=only, **dist_kw)
             windowed = True                 # the rest of the session was not read: its total is not counted
+            sizes = _cached_sizes(sid, chain)
         else:
-            turns = distill(chain, keep_thinking=not a.no_thinking,
-                            thinking_chars=a.thinking_chars, level=a.level, only=only, marks=marks)
+            # The whole chain is read once, and the size line comes with it.
+            r = cc_pass(chain, only=only, marks=marks, sizes=True, **dist_kw)
+            sizes = size_table(r["default"], r["user"], r["pieces"], r["compactions"])
+            _store_sizes(sid, chain, sizes)
+            turns = view_turns(r["pieces"], **view_kw) if views else r["turns"]
     if not turns:
         print(f"{PROG}: the requested window contains no turns." if windowed
+              else f"{PROG}: nothing of this view is in the session." if views
               else f"{PROG}: session had no distillable content.", file=sys.stderr)
         sys.exit(1)
 
     total = len(turns)
-    if a.since or a.until or a.last:
-        if not windowed:
-            turns = window(turns, since=a.since, until=a.until, last=a.last)
-            if not turns:
-                print(f"{PROG}: the requested window contains no turns.", file=sys.stderr)
-                sys.exit(1)
+    if (lo or hi or a.last) and not windowed:
+        turns = _window_utc(turns, lo, hi, a.last)
+        if not turns:
+            print(f"{PROG}: the requested window contains no turns.", file=sys.stderr)
+            sys.exit(1)
 
+    unit = "entries" if a.his and a.replies else "messages" if a.his else "replies" if a.replies else "turns"
     bits = []
     if a.since:  bits.append(f"since {a.since}")
     if a.until:  bits.append(f"until {a.until}")
-    if a.last:   bits.append(f"last {a.last} turns")
+    bits += comp_bits
+    if a.last:   bits.append(f"last {a.last} {unit}")
     if a.level != "full": bits.append("level=user (assistant prose dropped, tool-call intents kept)")
+    bits += _view_bits(a)
     if not bits:
         slice_note = ""
     elif windowed:
         slice_note = (", ".join(bits) + f" — {len(turns)} turns, read from the end of the session "
                       f"(its total is not counted; --full-pass counts it)")
+    elif comp_window:
+        slice_note = ", ".join(bits) + f" — {len(turns)} {unit}, read from that part of the session only"
     else:
-        slice_note = ", ".join(bits) + f" — {len(turns)} of {total} turns"
+        slice_note = ", ".join(bits) + f" — {len(turns)} of {total} {unit}"
 
     meta = (_ag_render_meta(ag_id, len(turns)) if ag_id
             else _codex_render_meta(codex_path, len(turns)) if codex_path
             else _cc_render_meta(chain, project_dir, len(turns), notes=notes, first_ts=own_start))
+    sid_shown = meta.get("sid", "?")
+    meta["sizes"] = (size_line(sizes) if sizes else
+                     f"**Sizes:** not counted, since this read covered only part of the session; "
+                     f"`{PROG} {sid_shown} --sizes` counts what each view would print")
     text = render(turns, meta,
                   with_header=not (a.no_header or a.raw),
                   with_meta=not a.raw,
                   slice_note=slice_note)
     _emit(text, chain, turns, a)
+
+
+def other_sizes(codex_path=None, ag_id=None):
+    """The size table of a Codex or Antigravity session (read whole; such files are small)."""
+    dist = ((lambda **k: distill_antigravity(ag_id, **k)) if ag_id
+            else (lambda **k: distill_codex(codex_path, **k)))
+    raw = dist(merge=False) if codex_path else dist()
+    return size_table(dist(), dist(level="user"), _pieces_of_turns(raw),
+                      _codex_compactions(codex_path) if codex_path else [])
+
+
+def print_sizes(chain, codex_path=None, ag_id=None, as_json=False):
+    """--sizes: what each view would print for one session, in tokens."""
+    if chain and not (codex_path or ag_id):
+        sid = _own_id(chain[-1])
+        sz = cc_sizes(chain, sid)
+    else:
+        sid = ag_id or _codex_id(codex_path)
+        sz = other_sizes(codex_path, ag_id)
+    t = size_tokens(sz)
+    if as_json:
+        print(json.dumps({"id": sid, "tokens": t}, indent=2))
+        return
+    rows = [("whole", t["whole"]), ("--level user", t["level_user"]), ("--his", t["his"]),
+            ("--his --quotes", t["his_quotes"]), ("--replies", t["replies"]), ("--his --replies", t["his_replies"])]
+    sc = t["since_compaction"]
+    print(f"{sid}: what each view prints, in tokens (about; the header included)")
+    for name, n in rows:
+        print(f"  {PROG} {sid[:8]} {name:<22} {n:>9,}" if name != "whole" else f"  {PROG} {sid[:8]} {'':<22} {n:>9,}")
+    if sc:
+        print(f"  after the last of {t['compactions']} compactions ({_local(sc['at'])}):")
+        for name, k in (("--since-compaction", "whole"), ("--since-compaction --his", "his"),
+                        ("--since-compaction --his --replies", "his_replies")):
+            print(f"  {PROG} {sid[:8]} {name:<36} {sc[k]:>9,}")
+    else:
+        print("  never compacted")
+
+
+def _view_bits(a):
+    """The banner's words for the --his/--replies view asked for."""
+    if a.his and a.replies:
+        return ["the dialogue: the user's own words and each turn's closing reply (reasoning, tool calls "
+                + ("" if a.notes else "and hidden notes ") + "left out"
+                + ("; quoted lines kept" if a.quotes else "; the lines the user quotes taken out") + ")"]
+    if a.his:
+        return ["the user's own words only" + (", with the lines they quote" if a.quotes
+                                                else ", without the lines they quote from the assistant")]
+    if a.replies:
+        return ["each turn's closing reply only (reasoning, tool calls " + ("" if a.notes else "and hidden notes ")
+                + "left out)"]
+    return []
+
+
+def _narrow(lo, clo, hi, chi):
+    """The tighter of two windows: the later start, the earlier end."""
+    lo = max(x for x in (lo, clo) if x) if (lo or clo) else None
+    hi = min(x for x in (hi, chi) if x) if (hi or chi) else None
+    return lo, hi
+
+
+def _window_utc(turns, lo=None, hi=None, last=None):
+    """`window` with bounds already converted to UTC strings."""
+    if lo or hi:
+        turns = [t for t in turns if (not t[2]) or ((not lo or t[2] >= lo) and (not hi or t[2] <= hi))]
+    if last and last > 0:
+        turns = turns[-last:]
+    return turns
+
+
+def _fix_optional_counts(argv):
+    """`--since-compaction` and `--before-compaction` take an optional count: one that is not a number
+    (a session id after the flag) is not theirs, so a 1 is put in its place."""
+    out = list(argv)
+    i = 0
+    while i < len(out):
+        if out[i] in ("--since-compaction", "--before-compaction") and (
+                i + 1 == len(out) or not out[i + 1].isdigit()):
+            out.insert(i + 1, "1")
+        i += 1
+    return out
 
 
 def _emit(text, chain, turns, a):

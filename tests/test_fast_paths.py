@@ -493,9 +493,11 @@ def test_digest_with_nothing_in_the_window_says_so(tmp_path):
 
 def test_since_and_last_say_that_the_total_is_not_counted_and_full_pass_counts_it(tmp_path):
     p = write(tmp_path / "s.jsonl", scenario("s1", n=80))
-    fast = subprocess.run([sys.executable, str(SCRIPT), p, "--no-header", "--last", "6"], capture_output=True, text=True)
+    env = dict(os.environ, HOME=str(tmp_path))            # a whole read caches its sizes under HOME
+    fast = subprocess.run([sys.executable, str(SCRIPT), p, "--no-header", "--last", "6"], capture_output=True,
+                          text=True, env=env)
     full = subprocess.run([sys.executable, str(SCRIPT), p, "--no-header", "--last", "6", "--full-pass"],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, env=env)
     assert fast.returncode == 0 and full.returncode == 0
     assert "6 turns, read from the end of the session" in fast.stdout
     assert "6 of " in full.stdout
@@ -505,5 +507,6 @@ def test_since_and_last_say_that_the_total_is_not_counted_and_full_pass_counts_i
 
 def test_an_empty_window_is_an_error_not_an_empty_brief(tmp_path):
     p = write(tmp_path / "s.jsonl", scenario("s1", n=20))
-    r = subprocess.run([sys.executable, str(SCRIPT), p, "--since", "2030-01-01"], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, str(SCRIPT), p, "--since", "2030-01-01"], capture_output=True, text=True,
+                       env=dict(os.environ, HOME=str(tmp_path)))
     assert r.returncode == 1 and "window contains no turns" in r.stderr

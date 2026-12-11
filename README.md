@@ -49,6 +49,10 @@ ccdistill path/to.jsonl       # a specific transcript file
 ccdistill --list [--json]     # discover recent sessions (non-interactive)
 ccdistill --pick              # interactive numbered picker (human terminal)
 ccdistill --project <name>    # newest session in a named project
+ccdistill <id> --sizes        # how many tokens each view below would print, before reading any
+ccdistill <id> --his          # only what you typed
+ccdistill <id> --his --replies          # the dialogue: your words and each closing reply
+ccdistill <id> --since-compaction       # only what came after the last compaction
 ```
 
 **The resume workflow (after a crash / power-cut / long gap):**
@@ -120,7 +124,7 @@ arrives through the parent's spawn call), so it is listed as a subagent of its p
 
 | Kept | Dropped |
 |------|---------|
-| Human + assistant natural-language text | Tool **outputs** (`tool_result` bodies) |
+| Human + assistant natural-language text, including messages typed while the assistant worked | Tool **outputs** (`tool_result` bodies) |
 | Assistant reasoning (`thinking`, truncated) | Injected `CLAUDE.md` / project system files |
 | Each `tool_use` as a one-line intent stub (`⏺ Bash: cargo test`) | `<system-reminder>` and metadata line-types |
 | Repo-verify resume header + session metadata | Subagent/sidechain turns, compaction summaries |
@@ -169,6 +173,11 @@ both forks; now the parent is ~87k tokens, the forks ~39k and ~62k, and `--famil
 --until WHEN       keep turns at/before WHEN (a bare date means end of that day)
 --last N           keep only the last N turns (applied after --since/--until)
 --level user       human turns + assistant tool-call intents only (drops assistant prose)
+--his              only what the human typed (see below); --quotes keeps the lines they quote
+--replies          each turn's closing reply only; --notes keeps the empty links a reader never sees
+--since-compaction [N]   only what came after the last compaction (N: the Nth-last)
+--before-compaction [N]  only what came before it; with --since-compaction, the stretch between two
+--sizes            how many tokens each view prints for the session, and stop (--json for JSON)
 --full-pass        with --since/--last: read the whole transcript instead of its end (slower;
                    the banner then counts the session's turns)
 --inherited        for a forked session: also show the history it copied from its parent
@@ -192,6 +201,46 @@ options slice it. Measured on a real 6 607-turn, 30-day session:
 | `ccdistill <id> --since 2026-08-04` | ~265k |
 | `ccdistill <id> --since 2026-08-04 --level user` | ~98k |
 | `ccdistill <id> --last 40` | ~4k — where it left off |
+
+When even that is too much, three views print one part of a session, and every brief's header
+has a **Sizes** line saying what each would print, so a session can choose before it reads
+(`--sizes` prints only that, `--list --json` gives it per session as `tokens`). Measured on a real
+18-day, 22-compaction session (2026-12-11, 267 MB of transcript):
+
+| invocation | prints | output |
+|---|---|---|
+| `ccdistill <id>` | everything | ~985k tokens |
+| `ccdistill <id> --his` | the 342 messages the human typed, without the lines they quote | ~26k |
+| `ccdistill <id> --his --quotes` | the same with the quoted lines | ~38k |
+| `ccdistill <id> --replies` | each turn's closing reply | ~77k |
+| `ccdistill <id> --his --replies` | the dialogue | ~103k |
+| `ccdistill <id> --since-compaction 2` | everything after the second-to-last compaction | ~61k, 0.24 s |
+| `ccdistill <id> --since-compaction 2 --his --replies` | the dialogue of that stretch | ~10k, 0.18 s |
+
+**`--his`** keeps what the human typed: messages, slash commands as `/name args`, shell commands
+typed into the app as `! command` (without their output), and messages typed while the assistant
+was working, which Claude Code stores as `queued_command` attachments rather than user lines (121
+of the 342 in that session). It leaves out skill bodies, scheduled prompts, background tasks'
+reports, messages from other sessions, the app's own prompts ("Try again"), image notes and the
+notes the app adds to a message, using the `origin` / `turnOrigin` / `isMeta` fields Claude Code
+writes, and for older transcripts without them, how a line begins. It also leaves out the lines
+the human quotes (`>`, outside code fences) and reply markers (`<!-- reply -->`): `--quotes`
+keeps the quoted lines.
+
+**`--replies`** keeps the last run of the assistant's text in each turn, without its reasoning,
+tool calls or intermediate notes, and without empty markdown links (`[](# "…")`, notes a reply
+carries for later sessions that render as nothing: half the reply text in that session; `--notes`
+keeps them). A turn starts at a user line after the assistant's output; a user line after a tool
+result (a skill body loaded by a tool call, a message typed mid-turn) is the same turn going on,
+and an interruption ends a turn. A reply to a turn the human did not start is headed with what
+started it (`### Claude · after a background task's report`), and dropped when shorter than 12
+characters (the reply to a ping). With `--his`, the two interleave in order.
+
+**`--since-compaction` / `--before-compaction`** cut at a compaction (by default the last; `N` for
+the Nth-last; both together for the stretch between two), found by a search of the file, and read
+only that part of the transcript. They combine with the views and with `--since/--until/--last`,
+but not with `--family`, whose members each have their own compactions; `--family` takes `--his`
+and `--replies`.
 
 Any slice prints a **PARTIAL VIEW** banner naming the window and the number of turns kept, so a
 partial read is never mistaken for the whole session. `--since` and `--last` are read from the
