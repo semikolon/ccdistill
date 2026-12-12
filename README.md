@@ -219,8 +219,8 @@ has a **Sizes** line saying what each would print, so a session can choose befor
 
 **`--his`** keeps what the human typed: messages, slash commands as `/name args`, shell commands
 typed into the app as `! command` (without their output), and messages typed while the assistant
-was working, which Claude Code stores as `queued_command` attachments rather than user lines (121
-of the 342 in that session). It leaves out skill bodies, scheduled prompts, background tasks'
+was working, which Claude Code stores as `queued_command` attachments rather than user lines (119
+of the 342 messages with text in that session). It leaves out skill bodies, scheduled prompts, background tasks'
 reports, messages from other sessions, the app's own prompts ("Try again"), image notes and the
 notes the app adds to a message, using the `origin` / `turnOrigin` / `isMeta` fields Claude Code
 writes, and for older transcripts without them, how a line begins. It also leaves out the lines
